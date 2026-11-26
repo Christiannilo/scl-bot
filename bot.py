@@ -835,6 +835,10 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/report — Generar resumen diario on-demand (admin)\n"
         "/pareto — Gráfico Pareto de RAM y disco por servidor (admin)\n"
         "/paises — Top países de jugadores, últimos 30 días (admin)\n"
+        "/kf2jug — Jugadores de KF2 en línea (admin)\n"
+        "/kf2mute · /kf2kick — Mute (texto) o expulsión de un jugador (admin)\n"
+        "/kf2ban · /kf2bans — Banear (con confirmación) o listar bans (admin)\n"
+        "/kf2say — Mensaje público en el servidor (admin)\n"
         "/help — Esta ayuda\n\n"
         "Servidores monitoreados:\n"
         "💀 Killing Floor 2\n"
@@ -1490,6 +1494,143 @@ async def paises_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"⚠️ Error al generar Pareto de países: {e}")
 
 
+# --- KF2 · moderación (solo admins, vía kf2-action.py) ---
+KF2_PY = "/opt/scl-bot/venv/bin/python3"
+KF2_ACTION = "/opt/scl-bot/kf2-action.py"
+KF2_SERVERS = ("KF2-1", "KF2-2")
+
+
+def _kf2_args(args):
+    """(servidor, resto_de_argumentos). El servidor puede ir al inicio o al final."""
+    args = [str(a) for a in (args or [])]
+    srv = "KF2-1"
+    if args and args[0].upper() in KF2_SERVERS:
+        srv = args.pop(0).upper()
+    elif args and args[-1].upper() in KF2_SERVERS:
+        srv = args.pop().upper()
+    return srv, args
+
+
+async def _kf2_run(*argv):
+    """Ejecuta kf2-action.py → (rc, salida). Nunca lanza: el error se reporta."""
+    try:
+        p = subprocess.run([KF2_PY, KF2_ACTION, *argv],
+                           capture_output=True, text=True, timeout=90)
+    except subprocess.TimeoutExpired:
+        return 1, "timeout (90 s) al ejecutar kf2-action"
+    except Exception as e:
+        return 1, f"no se pudo ejecutar kf2-action: {e}"
+    out = ((p.stdout or "") + (p.stderr or "")).strip() or "(sin salida)"
+    return p.returncode, out[:3000]
+
+
+async def _kf2_admin(update):
+    if update.effective_user.id not in ADMIN_IDS:
+        await update.message.reply_text(
+            "⛔ Solo los administradores pueden moderar el chat de KF2.")
+        return False
+    return True
+
+
+async def kf2jug_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/kf2jug [srv] — jugadores en línea con sus acciones disponibles."""
+    if not await _kf2_admin(update):
+        return
+    srv, _ = _kf2_args(context.args)
+    rc, out = await _kf2_run("players", srv)
+    await update.message.reply_text(f"🪪 Jugadores {srv} (rc={rc})\n{out}")
+
+
+async def kf2mute_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/kf2mute <jugador> [srv] — corta el texto del jugador (toggletext)."""
+    if not await _kf2_admin(update):
+        return
+    srv, rest = _kf2_args(context.args)
+    if not rest:
+        await update.message.reply_text("Uso: `/kf2mute <jugador> [KF2-1|KF2-2]`",
+                                        parse_mode="Markdown")
+        return
+    rc, out = await _kf2_run("mute", srv, " ".join(rest))
+    await update.message.reply_text(f"🔇 {srv} · rc={rc}\n{out}")
+
+
+async def kf2kick_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/kf2kick <jugador> [srv] — expulsa al jugador."""
+    if not await _kf2_admin(update):
+        return
+    srv, rest = _kf2_args(context.args)
+    if not rest:
+        await update.message.reply_text("Uso: `/kf2kick <jugador> [KF2-1|KF2-2]`",
+                                        parse_mode="Markdown")
+        return
+    rc, out = await _kf2_run("kick", srv, " ".join(rest))
+    await update.message.reply_text(f"🥾 {srv} · rc={rc}\n{out}")
+
+
+async def kf2bans_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/kf2bans [srv] — lista de bans."""
+    if not await _kf2_admin(update):
+        return
+    srv, _ = _kf2_args(context.args)
+    rc, out = await _kf2_run("bans", srv)
+    await update.message.reply_text(f"🚫 Bans {srv} (rc={rc})\n{out}")
+
+
+async def kf2say_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/kf2say <mensaje> [srv] — mensaje público en el chat del servidor (≤120)."""
+    if not await _kf2_admin(update):
+        return
+    srv, rest = _kf2_args(context.args)
+    msg = " ".join(rest)
+    if not msg:
+        await update.message.reply_text(
+            "Uso: `/kf2say <mensaje> [KF2-1|KF2-2]`", parse_mode="Markdown")
+        return
+    rc, out = await _kf2_run("say", srv, msg)
+    await update.message.reply_text(f"💬 {srv} · rc={rc}\n{out}")
+
+
+async def kf2ban_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/kf2ban <steamid64> [srv] — pide confirmación antes de banear."""
+    if not await _kf2_admin(update):
+        return
+    srv, rest = _kf2_args(context.args)
+    if len(rest) != 1 or not re.fullmatch(r"7656119\d{10}", rest[0]):
+        await update.message.reply_text(
+            "Uso: `/kf2ban <steamid64> [KF2-1|KF2-2]`\n"
+            "_El Steam ID lo entrega la alerta de ChatGuard._",
+            parse_mode="Markdown")
+        return
+    steamid = rest[0]
+    kb = InlineKeyboardMarkup([[
+        InlineKeyboardButton("⚠️ Sí, banear", callback_data=f"kf2ban:{srv}:{steamid}"),
+        InlineKeyboardButton("✖️ Cancelar", callback_data="kf2ban:cancel"),
+    ]])
+    await update.message.reply_text(
+        f"¿Banear {steamid} en {srv}?\n"
+        "Se agrega a la ban list del servidor (no se revierte desde aquí).",
+        reply_markup=kb)
+
+
+async def kf2ban_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Confirmación del /kf2ban (solo admins)."""
+    q = update.callback_query
+    if q.from_user.id not in ADMIN_IDS:
+        await q.answer("⛔ Solo los administradores.", show_alert=True)
+        return
+    parts = q.data.split(":")
+    if len(parts) < 3 or parts[1] == "cancel":
+        await q.edit_message_text("✖️ Ban cancelado.")
+        return
+    _, srv, steamid = parts
+    if not re.fullmatch(r"7656119\d{10}", steamid):
+        # defensa: nunca banear un id que no tenga formato steamid64
+        await q.edit_message_text("❌ Ban cancelado: steamid inválido.")
+        return
+    rc, out = await _kf2_run("ban", srv, steamid)
+    await q.edit_message_text(f"{'✅' if rc == 0 else '❌'} Ban {srv} {steamid}\n{out}")
+
+
 # --- Main ---
 def main():
     log.info("Starting SCL San Enrique Bot...")
@@ -1510,6 +1651,14 @@ def main():
     app.add_handler(CommandHandler("pareto", pareto_cmd))
     app.add_handler(CommandHandler("grafico", grafico_cmd))
     app.add_handler(CommandHandler("paises", paises_cmd))
+    # KF2 · moderación (solo admins) — vía kf2-action.py
+    app.add_handler(CommandHandler(["kf2jug", "jugadores"], kf2jug_cmd))
+    app.add_handler(CommandHandler("kf2mute", kf2mute_cmd))
+    app.add_handler(CommandHandler("kf2kick", kf2kick_cmd))
+    app.add_handler(CommandHandler("kf2ban", kf2ban_cmd))
+    app.add_handler(CommandHandler("kf2bans", kf2bans_cmd))
+    app.add_handler(CommandHandler("kf2say", kf2say_cmd))
+    app.add_handler(CallbackQueryHandler(kf2ban_cb, pattern=r"^kf2ban:"))
 
     log.info("Bot is running!")
     app.run_polling(drop_pending_updates=False)
