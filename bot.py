@@ -181,9 +181,9 @@ def md_escape(text):
     return text
 
 def sanitize_name(name):
-    """Keep only alphanumeric characters from player names."""
+    """Limpia caracteres que rompen Markdown, conservando espacios y acentos."""
     import re as _re
-    return _re.sub(r'[^a-zA-Z0-9]', '', name)
+    return _re.sub(r'[^a-zA-Z0-9 .\-áéíóúñüÁÉÍÓÚÑÜ]', '', name)
 
 
 # --- Changelog ---
@@ -614,6 +614,60 @@ def a2s_info(host, port, timeout=5):
         log.warning(f"quakestat A2S query failed for {host}:{port}: {e}")
         return None
 
+_KF2_GUARD = None
+
+
+def _kf2_wa(key):
+    """Sesión WebAdmin de KF2-1/KF2-2 vía kf2-chatguard (credenciales SOLO en
+    el .env/.ini, nunca en código) → instancia logueada o None."""
+    global _KF2_GUARD
+    if _KF2_GUARD is None:
+        try:
+            spec = importlib.util.spec_from_file_location(
+                "kf2_chatguard", "/opt/scl-bot/kf2-chatguard.py")
+            if spec is None:
+                raise ImportError("spec nulo")
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            _KF2_GUARD = mod
+        except Exception as e:
+            log.warning(f"kf2-chatguard no importable: {e}")
+            return None
+    cfg = _KF2_GUARD.SERVERS.get(key)
+    if not cfg:
+        return None
+    try:
+        ip = _KF2_GUARD.Guard._container_ip(cfg["uuid"])
+        wa = _KF2_GUARD.WebAdmin(ip, cfg["port"])
+        return wa if wa.login() else None
+    except Exception as e:
+        log.warning(f"WebAdmin {key} inaccesible: {e}")
+        return None
+
+
+def kf2_webadmin_info(srv):
+    """Jugadores REALES de KF2 vía WebAdmin (fuente de verdad, misma que usa
+    ChatGuard y /moderar) + mapa/vía A2S. Devuelve info dict o None."""
+    key = "KF2-1" if srv.get("name") == "Killing Floor 2" else "KF2-2"
+    wa = _kf2_wa(key)
+    if wa is None:
+        return None
+    try:
+        rows = wa.players()
+    except Exception as e:
+        log.warning(f"WebAdmin players falló para {key}: {e}")
+        return None
+    a2s = a2s_info(resolve_host(srv["host"], srv["port"]), srv["port"])
+    return {
+        "name": (a2s or {}).get("name") or srv["name"],
+        "map": (a2s or {}).get("map", ""),
+        "game": "",
+        "players": len(rows),
+        "max_players": (a2s or {}).get("max_players") or srv.get("slot_count", 6),
+        "online_names": [r["name"] for r in rows],
+    }
+
+
 def q2_info(host, port, timeout=5):
     """Query Q2Pro server using native Quake 2 status protocol."""
     try:
@@ -697,15 +751,15 @@ def a2s_players(host, port, timeout=5):
 
 # --- KF2 WebAdmin Scraper ---
 def get_kf2_details():
-    """Get detailed KF2 info from WebAdmin."""
+    """Detalle KF2 desde WebAdmin (mapa, ola, jugadores con perk y kills).
+
+    Sesión vía kf2-chatguard: credenciales SOLO en /root/.scl-bot.env o en el
+    .ini del juego — nunca en código (antes había un basic-auth hardcodeado)."""
     try:
-        import urllib.request
-        url = f"http://{get_public_ip()}:8082/ServerAdmin/current/info"
-        import base64
-        credentials = base64.b64encode(b"admin:cld94hucc3CMNpKmc9t3").decode()
-        req = urllib.request.Request(url, headers={"Authorization": f"Basic {credentials}", "User-Agent": "SCL-Bot/1.0"})
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            html = resp.read().decode('utf-8', errors='replace')
+        wa = _kf2_wa("KF2-1")
+        if wa is None:
+            return None
+        html = wa._get("/ServerAdmin/current/info")
         import re
         map_m = re.search(r'<dd class="gs_map">(.*?)</dd>', html)
         wave_m = re.search(r'<dd class="gs_wave">(.*?)</dd>', html)
@@ -908,6 +962,11 @@ async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 rcon_port=srv.get("rcon_port", 25575),
                 name=srv["name"],
             )
+        elif srv.get("type") == "source" and srv["name"].startswith("Killing Floor"):
+            # KF2: WebAdmin = fuente de verdad (A2S pudo reportar 0 durante
+            # cambios de mapa); si falla, cae a A2S como hasta ahora.
+            info = kf2_webadmin_info(srv) or a2s_info(
+                resolve_host(srv["host"], srv["port"]), srv["port"])
         else:
             info = a2s_info(resolve_host(srv["host"], srv["port"]), srv["port"])
         if info:
@@ -925,8 +984,8 @@ async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 if srv.get("type") != "enshrouded":
                     lines.append(f'   Mapa: {md_escape(info["map"])}')
             lines.append(f'   Jugadores: {info["players"]}/{info["max_players"]}')
-            # Show player names for Enshrouded (A2S can't)
-            if srv.get("type") == "enshrouded" and info.get("online_names"):
+            # Show online player names (A2S can't for Enshrouded; KF2 viene de WebAdmin)
+            if info.get("online_names"):
                 lines.append(f'   Online: {", ".join(sanitize_name(n) for n in info["online_names"])}')
         else:
             lines.append(f'{srv["emoji"]} *{md_escape(srv["name"])}* — 🔴 Sin respuesta')
@@ -1197,7 +1256,7 @@ WHITELIST_PATH = "/var/lib/pterodactyl/volumes/7052e797-3532-46bf-bb9d-7a19a69e2
 MINECRAFT_CONTAINER = "7052e797-3532-46bf-bb9d-7a19a69e2ef0"
 RCON_HOST = None  # se detecta dinámicamente
 RCON_PORT = 25575
-RCON_PASSWORD = "q2RconAdm1n"
+RCON_PASSWORD = os.environ.get("SCL_RCON_PASSWORD", "")  # desde /root/.scl-bot.env (NUNCA en código)
 
 def offline_uuid(username):
     """Genera el UUID offline de Minecraft (MD5 de 'OfflinePlayer:nombre')."""
