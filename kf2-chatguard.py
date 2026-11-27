@@ -544,9 +544,9 @@ class Guard:
                 steam = None
         if steam:
             lines.append(f"Steam ID de {authors[0]}: {steam} (ban manual si procede)")
-        lines.append("Acciones desde este chat (solo admin): /kf2jug · "
-                     "/kf2mute|/kf2kick <jugador> · /kf2ban <steamid> · "
-                     "/kf2say <mensaje> — el daemon no lee Telegram por su cuenta.")
+        lines.append("Acciones desde este chat (solo admin): /moderar (menú con "
+                     "botones) o /kf2jug · /kf2mute|/kf2kick <jugador> · "
+                     "/kf2ban <steamid> — el daemon no lee Telegram por su cuenta.")
 
         ok = send_telegram("\n".join(lines), dry=self.dry)
         if ok:

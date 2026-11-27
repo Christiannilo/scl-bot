@@ -836,6 +836,7 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/pareto — Gráfico Pareto de RAM y disco por servidor (admin)\n"
         "/paises — Top países de jugadores, últimos 30 días (admin)\n"
         "/kf2jug — Jugadores de KF2 en línea (admin)\n"
+        "/moderar — Menú interactivo: jugador → acción → confirmación (admin)\n"
         "/kf2mute · /kf2kick — Mute (texto) o expulsión de un jugador (admin)\n"
         "/kf2ban · /kf2bans — Banear (con confirmación) o listar bans (admin)\n"
         "/kf2say — Mensaje público en el servidor (admin)\n"
@@ -1631,6 +1632,210 @@ async def kf2ban_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await q.edit_message_text(f"{'✅' if rc == 0 else '❌'} Ban {srv} {steamid}\n{out}")
 
 
+# --- KF2 · menú interactivo de moderación (paso a paso por botones) ---
+KF2_ACTION_LABELS = {
+    "mutevoice": ("🔇 Silenciar voz", "Apaga el micrófono del jugador."),
+    "unmutevoice": ("🔊 Quitar silencio", "Devuelve el micrófono al jugador."),
+    "kick": ("🥾 Kick", "Expulsa al jugador de la partida."),
+    "sessionban": ("🚫 Ban de sesión", "No puede volver hasta el próximo reinicio del server."),
+    "banip": ("🚫 Ban por IP", "Bloquea la IP del jugador en este servidor."),
+    "banid": ("🚫 Ban por Unique ID", "Banea por ID único del juego."),
+    "steamid_ban": ("🚫 Ban SteamID (permanente)", "Agrega su Steam ID a la ban list del servidor."),
+}
+KF2_MENU_KEY = "kf2_menu"
+
+
+async def _kf2_players(srv):
+    """Lista de jugadores en JSON desde WebAdmin → (rows, error)."""
+    rc, out = await _kf2_run("players", srv, "--json")
+    if rc != 0:
+        return None, out
+    try:
+        return json.loads(out), None
+    except Exception:
+        return None, "respuesta inesperada: " + out[:200]
+
+
+def _kf2_state(context, srv=None, players=None):
+    st = context.chat_data.get(KF2_MENU_KEY)
+    if st is None:
+        st = {"srv": srv or "KF2-1", "players": [], "sel": None,
+              "action": None, "steamid": None}
+        context.chat_data[KF2_MENU_KEY] = st
+    if srv:
+        st["srv"] = srv
+    if players is not None:
+        st["players"] = players
+    return st
+
+
+def _kf2_kb(rows):
+    return InlineKeyboardMarkup(rows)
+
+
+async def _kf2_menu_list(update, context, srv):
+    """Paso 1: jugadores en línea (mensaje nuevo o edición)."""
+    players, err = await _kf2_players(srv)
+    if players is None:
+        text = f"⚠️ {srv}: no pude leer los jugadores.\n{err}"
+        kb = _kf2_kb([[InlineKeyboardButton("🔄 Reintentar",
+                                            callback_data="kf2m:refresh"),
+                       InlineKeyboardButton("✖️ Cerrar",
+                                            callback_data="kf2m:cancel")]])
+    elif not players:
+        text = (f"🛡️ Moderación · {srv}\n\n"
+                "Sin jugadores en línea. Nada que moderar.")
+        kb = _kf2_kb([[InlineKeyboardButton("🔄 Actualizar",
+                                            callback_data="kf2m:refresh"),
+                       InlineKeyboardButton("✖️ Cerrar",
+                                            callback_data="kf2m:cancel")]])
+    else:
+        _kf2_state(context, srv=srv, players=players)
+        st = _kf2_state(context)
+        st.update(sel=None, action=None, steamid=None)
+        lines = [f"🛡️ Moderación · {srv}",
+                 f"Jugadores en línea ({len(players)}):", ""]
+        btns = []
+        for i, p in enumerate(players):
+            lines.append(f"{i + 1}. {p['name']}")
+            btns.append([InlineKeyboardButton(
+                f"🎯 {p['name']}", callback_data=f"kf2m:p:{i}")])
+        lines += ["", "Toca un jugador para ver sus acciones."]
+        btns.append([InlineKeyboardButton("🔄 Actualizar",
+                                          callback_data="kf2m:refresh"),
+                     InlineKeyboardButton("✖️ Cerrar",
+                                          callback_data="kf2m:cancel")])
+        text, kb = "\n".join(lines), _kf2_kb(btns)
+    await update.message.reply_text(text, reply_markup=kb)
+
+
+async def kf2menu_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/moderar [srv] — menú interactivo de moderación de KF2."""
+    if not await _kf2_admin(update):
+        return
+    srv, _ = _kf2_args(context.args)
+    await _kf2_menu_list(update, context, srv)
+
+
+async def kf2menu_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Navegación del menú: jugador → acción → confirmación → resultado."""
+    q = update.callback_query
+    if q.from_user.id not in ADMIN_IDS:
+        await q.answer("⛔ Solo los administradores.", show_alert=True)
+        return
+    await q.answer()
+    parts = q.data.split(":")
+    st = _kf2_state(context)
+    act = parts[1] if len(parts) > 1 else ""
+
+    # --- paso 0: salida ---
+    if act == "cancel":
+        await q.edit_message_text("✖️ Menú de moderación cerrado.")
+        return
+
+    # --- paso 1b: refrescar lista (edición en el mismo mensaje) ---
+    if act == "refresh":
+        players, err = await _kf2_players(st["srv"])
+        if players is None:
+            await q.edit_message_text(f"⚠️ No pude leer los jugadores.\n{err}")
+            return
+        if not players:
+            await q.edit_message_text(
+                f"🛡️ Moderación · {st['srv']}\n\nSin jugadores en línea.")
+            return
+        st.update(players=players, sel=None, action=None, steamid=None)
+        lines = [f"🛡️ Moderación · {st['srv']}",
+                 f"Jugadores en línea ({len(players)}):", ""]
+        btns = []
+        for i, p in enumerate(players):
+            lines.append(f"{i + 1}. {p['name']}")
+            btns.append([InlineKeyboardButton(
+                f"🎯 {p['name']}", callback_data=f"kf2m:p:{i}")])
+        lines += ["", "Toca un jugador para ver sus acciones."]
+        btns.append([InlineKeyboardButton("🔄 Actualizar",
+                                          callback_data="kf2m:refresh"),
+                     InlineKeyboardButton("✖️ Cerrar",
+                                          callback_data="kf2m:cancel")])
+        await q.edit_message_text("\n".join(lines), reply_markup=_kf2_kb(btns))
+        return
+
+    # --- paso 2: acciones del jugador elegido ---
+    if act == "p":
+        idx = int(parts[2])
+        if idx >= len(st["players"]):
+            await q.edit_message_text("⚠️ La lista cambió; vuelve a empezar con /moderar.")
+            return
+        p = st["players"][idx]
+        st.update(sel=idx, action=None, steamid=None)
+        avail = [k for k in p.get("actions", {})]
+        lines = [f"🛡️ {p['name']} · {st['srv']}", "", "Acciones disponibles:"]
+        btns = []
+        for k in avail:
+            label = KF2_ACTION_LABELS.get(k, (k.capitalize(), ""))[0]
+            lines.append(f"• {label}")
+            btns.append([InlineKeyboardButton(label, callback_data=f"kf2m:a:{k}")])
+        btns.append([InlineKeyboardButton("🚫 Ban SteamID (permanente)",
+                                          callback_data="kf2m:a:steamid_ban")])
+        btns.append([InlineKeyboardButton("↩️ Volver", callback_data="kf2m:refresh"),
+                     InlineKeyboardButton("✖️ Cerrar", callback_data="kf2m:cancel")])
+        await q.edit_message_text("\n".join(lines), reply_markup=_kf2_kb(btns))
+        return
+
+    # --- paso 3: confirmación de la acción ---
+    if act == "a":
+        key = parts[2]
+        p = st["players"][st["sel"]] if st.get("sel") is not None else None
+        if p is None:
+            await q.edit_message_text("⚠️ Sin jugador seleccionado; usa /moderar.")
+            return
+        st.update(action=key, steamid=None)
+        label, desc = KF2_ACTION_LABELS.get(key, (key, ""))
+        text = f"⚠️ ¿{label} a {p['name']} en {st['srv']}?\n{desc}"
+        if key == "steamid_ban":
+            rc, out = await _kf2_run("steamid", st["srv"], p["name"])
+            if rc != 0:
+                st["action"] = None
+                await q.edit_message_text(
+                    f"⚠️ No obtuve el Steam ID de {p['name']}.\n{out}",
+                    reply_markup=_kf2_kb([[InlineKeyboardButton(
+                        "↩️ Volver", callback_data=f"kf2m:p:{st['sel']}")]]))
+                return
+            st["steamid"] = out.strip()
+            text += f"\n\nSteam ID: {st['steamid']}"
+        kb = _kf2_kb([[InlineKeyboardButton("✅ Ejecutar",
+                                             callback_data="kf2m:go"),
+                       InlineKeyboardButton("↩️ Volver",
+                                            callback_data=f"kf2m:p:{st['sel']}"),
+                       InlineKeyboardButton("✖️ Cancelar",
+                                            callback_data="kf2m:cancel")]])
+        await q.edit_message_text(text, reply_markup=kb)
+        return
+
+    # --- paso 4: ejecución ---
+    if act == "go":
+        key = st.get("action")
+        p = st["players"][st["sel"]] if st.get("sel") is not None else None
+        if p is None or not key:
+            await q.edit_message_text("⚠️ Estado perdido; vuelve a empezar con /moderar.")
+            return
+        if key == "steamid_ban":
+            rc, out = await _kf2_run("ban", st["srv"], st["steamid"] or "")
+        else:
+            rc, out = await _kf2_run("do", st["srv"], p["name"], key)
+        label = KF2_ACTION_LABELS.get(key, (key, ""))[0]
+        icon = "✅" if rc == 0 else "❌"
+        text = f"{icon} {label} · {p['name']} · {st['srv']}\n\n{out}"
+        kb = _kf2_kb([[InlineKeyboardButton("↩️ Otro jugador",
+                                            callback_data="kf2m:refresh"),
+                       InlineKeyboardButton("✖️ Cerrar",
+                                            callback_data="kf2m:cancel")]])
+        st.update(action=None, steamid=None)
+        await q.edit_message_text(text, reply_markup=kb)
+        return
+
+    await q.edit_message_text("⚠️ Comando de menú desconocido.")
+
+
 # --- Main ---
 def main():
     log.info("Starting SCL San Enrique Bot...")
@@ -1658,7 +1863,9 @@ def main():
     app.add_handler(CommandHandler("kf2ban", kf2ban_cmd))
     app.add_handler(CommandHandler("kf2bans", kf2bans_cmd))
     app.add_handler(CommandHandler("kf2say", kf2say_cmd))
+    app.add_handler(CommandHandler(["moderar", "mod", "kf2menu"], kf2menu_cmd))
     app.add_handler(CallbackQueryHandler(kf2ban_cb, pattern=r"^kf2ban:"))
+    app.add_handler(CallbackQueryHandler(kf2menu_cb, pattern=r"^kf2m:"))
 
     log.info("Bot is running!")
     app.run_polling(drop_pending_updates=False)

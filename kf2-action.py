@@ -6,12 +6,16 @@ Uso:
   kf2-action.py mute|kick <KF2-1|KF2-2> <nombre>
   kf2-action.py ban <KF2-1|KF2-2> <steamid64>          # agrega ban (manual)
   kf2-action.py bans <KF2-1|KF2-2>                     # lista bans
+  kf2-action.py steamid <KF2-1|KF2-2> <nombre>         # steamid64 de un jugador
+  kf2-action.py do <KF2-1|KF2-2> <nombre> <accion>     # acción genérica del form
   kf2-action.py say <KF2-1|KF2-2> "mensaje"            # mensaje público (≤120)
+  kf2-action.py players <srv> --json                   # jugadores en JSON
 
 El daemon kf2-chatguard NO banea solo; este CLI es la vía de escalamiento
 cuando Christian confirma desde la alerta de Telegram.
 """
 import importlib.util
+import json
 import os
 import re
 import sys
@@ -36,6 +40,9 @@ def main():
 
     if cmd == "players":
         rows = wa.players()
+        if "--json" in sys.argv:
+            print(json.dumps(rows, ensure_ascii=False))
+            return 0
         if not rows:
             print("sin jugadores en línea")
         for r in rows:
@@ -80,6 +87,33 @@ def main():
         ids = re.findall(r"\b(7656119\d{10})\b", out)
         print("bans:", ids or "ninguno")
         return 0
+
+    if cmd == "do":
+        # acción genérica por clave del formulario (kick, sessionban, banip,
+        # banid, mutevoice, unmutevoice) — es lo que usa el menú del bot
+        if len(sys.argv) < 5:
+            print("uso: do <KF2-1|KF2-2> <nombre> <accion>"); return 2
+        name, act = sys.argv[3], sys.argv[4]
+        rows = wa.players()
+        target = next((r for r in rows if r["name"].lower() == name.lower()), None)
+        if not target:
+            print(f"'{name}' no está en línea. En línea:",
+                  [r["name"] for r in rows])
+            return 1
+        av = next((k for k in target["actions"] if k.lower() == act.lower()), None)
+        if not av:
+            print("acción no disponible; disponibles:",
+                  list(target["actions"])); return 1
+        ok, raw = wa.do_action(target["playerkey"], av)
+        print((f"OK: {name} <- {av}" if ok else f"FALLÓ: {av} -> ") + raw[:300])
+        return 0 if ok else 1
+
+    if cmd == "steamid":
+        if len(sys.argv) < 4:
+            print("falta el nombre"); return 2
+        sid = wa.steamid_of(sys.argv[3])
+        print(sid or f"sin steamid de '{sys.argv[3]}' (¿está en línea?)")
+        return 0 if sid else 1
 
     if cmd == "say":
         if len(sys.argv) < 4:
