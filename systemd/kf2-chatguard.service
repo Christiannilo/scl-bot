@@ -1,0 +1,14 @@
+[Unit]
+Description=KF2 Chatguard - Monitoreo en tiempo real del chat KF2
+After=docker.service network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/scl-bot
+EnvironmentFile=-/root/.scl-bot.env
+ExecStart=/opt/scl-bot/venv/bin/python3 /opt/scl-bot/kf2-chatguard.py
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
