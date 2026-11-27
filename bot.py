@@ -838,6 +838,7 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/kf2jug — Jugadores de KF2 en línea (admin)\n"
         "/moderar — Menú interactivo: jugador → acción → confirmación (admin)\n"
         "/kf2mute · /kf2kick — Mute (texto) o expulsión de un jugador (admin)\n"
+        "/kf2warn — Advertencia pública en el chat del server (admin)\n"
         "/kf2ban · /kf2bans — Banear (con confirmación) o listar bans (admin)\n"
         "/kf2say — Mensaje público en el servidor (admin)\n"
         "/help — Esta ayuda\n\n"
@@ -1591,6 +1592,24 @@ async def kf2say_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"💬 {srv} · rc={rc}\n{out}")
 
 
+async def kf2warn_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/kf2warn <jugador> [motivo] — advertencia pública en el chat del server."""
+    if not await _kf2_admin(update):
+        return
+    srv, rest = _kf2_args(context.args)
+    if not rest:
+        await update.message.reply_text(
+            "Uso: `/kf2warn <jugador> [motivo] [KF2-1|KF2-2]`\n"
+            "Sin motivo usa la advertencia estándar.",
+            parse_mode="Markdown")
+        return
+    name = rest[0]
+    reason = " ".join(rest[1:])
+    msg = _kf2_warn_text(name, reason)
+    rc, out = await _kf2_run("say", srv, msg)
+    await update.message.reply_text(f"⚠️ {srv} · rc={rc}\nEnviado: {msg}\n{out}")
+
+
 async def kf2ban_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """/kf2ban <steamid64> [srv] — pide confirmación antes de banear."""
     if not await _kf2_admin(update):
@@ -1641,7 +1660,17 @@ KF2_ACTION_LABELS = {
     "banip": ("🚫 Ban por IP", "Bloquea la IP del jugador en este servidor."),
     "banid": ("🚫 Ban por Unique ID", "Banea por ID único del juego."),
     "steamid_ban": ("🚫 Ban SteamID (permanente)", "Agrega su Steam ID a la ban list del servidor."),
+    "advertir": ("⚠️ Advertir", "Mensaje público en el chat del server: advertencia formal."),
 }
+KF2_WARN_DEFAULT = "advertencia por conducta inapropiada. La próxima falta será sanción."
+
+
+def _kf2_warn_text(name, reason=""):
+    """Mensaje público de advertencia (≤120, límite de WebAdmin say)."""
+    reason = (reason or "").strip() or KF2_WARN_DEFAULT
+    return f"⚠️ {name}: {reason}"[:118]
+
+
 KF2_MENU_KEY = "kf2_menu"
 
 
@@ -1774,6 +1803,7 @@ async def kf2menu_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
             label = KF2_ACTION_LABELS.get(k, (k.capitalize(), ""))[0]
             lines.append(f"• {label}")
             btns.append([InlineKeyboardButton(label, callback_data=f"kf2m:a:{k}")])
+        btns.append([InlineKeyboardButton("⚠️ Advertir", callback_data="kf2m:a:advertir")])
         btns.append([InlineKeyboardButton("🚫 Ban SteamID (permanente)",
                                           callback_data="kf2m:a:steamid_ban")])
         btns.append([InlineKeyboardButton("↩️ Volver", callback_data="kf2m:refresh"),
@@ -1791,6 +1821,8 @@ async def kf2menu_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
         st.update(action=key, steamid=None)
         label, desc = KF2_ACTION_LABELS.get(key, (key, ""))
         text = f"⚠️ ¿{label} a {p['name']} en {st['srv']}?\n{desc}"
+        if key == "advertir":
+            text += f"\n\nMensaje: {_kf2_warn_text(p['name'])}"
         if key == "steamid_ban":
             rc, out = await _kf2_run("steamid", st["srv"], p["name"])
             if rc != 0:
@@ -1818,7 +1850,9 @@ async def kf2menu_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if p is None or not key:
             await q.edit_message_text("⚠️ Estado perdido; vuelve a empezar con /moderar.")
             return
-        if key == "steamid_ban":
+        if key == "advertir":
+            rc, out = await _kf2_run("say", st["srv"], _kf2_warn_text(p["name"]))
+        elif key == "steamid_ban":
             rc, out = await _kf2_run("ban", st["srv"], st["steamid"] or "")
         else:
             rc, out = await _kf2_run("do", st["srv"], p["name"], key)
@@ -1863,6 +1897,7 @@ def main():
     app.add_handler(CommandHandler("kf2ban", kf2ban_cmd))
     app.add_handler(CommandHandler("kf2bans", kf2bans_cmd))
     app.add_handler(CommandHandler("kf2say", kf2say_cmd))
+    app.add_handler(CommandHandler("kf2warn", kf2warn_cmd))
     app.add_handler(CommandHandler(["moderar", "mod", "kf2menu"], kf2menu_cmd))
     app.add_handler(CallbackQueryHandler(kf2ban_cb, pattern=r"^kf2ban:"))
     app.add_handler(CallbackQueryHandler(kf2menu_cb, pattern=r"^kf2m:"))
