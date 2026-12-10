@@ -7,7 +7,9 @@ Flujo:
   → ventana deslizante (≥3 hits/60s, ≥2 autores/600s, o 1 hit severo)
   → validación con decisor local tev1:4b (/v1/systemone, noul 'riesgo')
   → alerta Telegram (SCL bot → SCL_ALERT_CHAT del .env)
-  → acción en el server vía WebAdmin: mute (toggletext) / kick.
+  → 1ª falta: advertencia automática en el chat del server;
+    2ª falta (misma persona, ventana 24 h): sanción real vía WebAdmin
+    (mute toggletext / kick). BAN NUNCA es automático.
      BAN NUNCA es automático — solo se informa el Steam ID listo para banear.
 
 Modos:
@@ -56,7 +58,7 @@ ADMIN_USER = "Admin"
 
 def admin_password():
     """Password del WebAdmin: env → config persistida del juego. NUNCA literal."""
-    pw = os.environ.get("KF2_ADMIN_PW")
+    pw = os.environ.get("KF2_ADMIN_PW") or os.environ.get("KF2_WEBADMIN_PASS")
     if pw:
         return pw
     for cfg in SERVERS.values():
@@ -110,9 +112,12 @@ LLM_THRESHOLD = 0.50        # con corroboration (≥3/60s o ≥2 autores)
 ISOLATED_THRESHOLD = 0.75   # hit aislado: exigente para no molestar
 KICK_THRESHOLD = 0.70
 LLM_TIMEOUT_S = 45
-# Marcha blanca (2026-11-21): acciones en sombra hasta visto bueno de Christian.
-# CHATGUARD_SHADOW=0 en la unit habilita ejecución real de mute/kick.
-SHADOW = os.environ.get("CHATGUARD_SHADOW", "1") != "0"
+# Política de faltas (2026-11-27, decide Christian): adiós marcha blanca.
+# 1ª incidencia confirmada → advertencia formal automática en el chat.
+# 2ª incidencia (misma persona, mismo server, dentro de STRIKE_WINDOW_S)
+#   → sanción real (mute/kick según el decisor). Ban sigue solo manual.
+STRIKE_WINDOW_S = 24 * 3600
+WARN_TEMPLATE = "⚠️ {autor}: advertencia por conducta inapropiada. La próxima falta será sanción."
 
 # Gatillantes por severidad (reglas → mandan al decisor; no castigan solas)
 SEV3 = re.compile(  # grave: menores / amenazas / doxxing → escala sola
@@ -393,6 +398,7 @@ class Guard:
         self.recent = {s: [] for s in SERVERS}     # ventana de contexto
         self.last_alert = {s: 0.0 for s in SERVERS}
         self.last_author_action = {}
+        self.strikes = {}          # (server, autor) -> [ts incidencias]
         self.bot_msgs = {s: 0 for s in SERVERS}
         self.human_msgs = {s: 0 for s in SERVERS}
         self.wa = {}
@@ -545,10 +551,11 @@ class Guard:
         for a in authors:
             self.last_author_action[(server, a)] = now
 
-        # acción (kick solo considera SEV3 reciente, no arrastrado de 10 min)
+        # política de faltas (advertencia 1ª / sanción 2ª); kick solo
+        # considera SEV3 reciente, no arrastrado de 10 min
         sev_fast = [h for h in severe if now - h[0] <= WINDOW_FAST_S]
-        action_taken, action_note = self.act(server, authors, prob, sev_fast,
-                                             corroborated)
+        action_taken, action_note = self.react(server, authors, prob, sev_fast,
+                                               corroborated, now)
 
         lines = [f"⚠️ CHATGUARD · {server}"]
         lines.append(f"Autores: {', '.join(authors)} · riesgo "
@@ -580,6 +587,38 @@ class Guard:
                "prob": prob, "action": action_taken, "sent": ok})
         log(f"{server} ALERTA enviada={ok} acción={action_taken} nota={action_note}")
 
+    def react(self, server, authors, prob, severe, corroborated, now):
+        """Política de faltas: 1ª → advertencia en el chat del server;
+        2ª (misma persona, ventana STRIKE_WINDOW_S) → sanción vía act()."""
+        if self.dry:
+            return None, "[DRY] sin acción (modo prueba)"
+        first, repeat, notes = [], [], []
+        for a in authors:
+            k = (server, a)
+            prev = [t for t in self.strikes.get(k, [])
+                    if now - t <= STRIKE_WINDOW_S]
+            self.strikes[k] = prev + [now]
+            (repeat if prev else first).append(a)
+        for a in first:
+            try:
+                ok = self.wa_for(server).say(WARN_TEMPLATE.format(autor=a))
+            except Exception as e:
+                ok = False
+                log(f"{server}: advertencia falló: {e}")
+            notes.append(f"advertencia automática a {a} "
+                         f"{'enviada al chat' if ok else 'FALLÓ'}")
+            audit({"ev": "advertencia", "server": server, "author": a,
+                   "said": ok})
+            log(f"{server} 1ª falta de {a} → advertencia enviada={ok}")
+        if not repeat:
+            return "advertencia", " · ".join(notes)
+        taken, note = self.act(server, repeat, prob, severe, corroborated)
+        notes.append(f"2ª incidencia de {', '.join(repeat)} → {note}")
+        audit({"ev": "sancion", "server": server, "authors": repeat,
+               "action": taken, "prob": prob})
+        log(f"{server} 2ª falta de {', '.join(repeat)} → acción={taken}")
+        return taken or "sancion", " · ".join(notes)
+
     def act(self, server, authors, prob, severe, corroborated):
         """Decide y ejecuta acción. Nunca banea solo."""
         thr = LLM_THRESHOLD if corroborated else ISOLATED_THRESHOLD
@@ -595,11 +634,6 @@ class Guard:
             return None, "sin acción"
         if self.dry:
             return f"dry-{want}", f"[DRY] {want} pendiente (modo prueba)"
-        if SHADOW:
-            return (f"shadow-{want}",
-                    f"[MARCHA BLANCA] {want} NO ejecutado sobre "
-                    f"{', '.join(authors)} — pendiente de tu visto bueno")
-
         wa = self.wa_for(server)
         rows = wa.players()
         target = None
@@ -736,7 +770,8 @@ def main():
     guard = Guard(dry=args.dry, use_llm=not args.no_llm)
     if args.announce:
         send_telegram("✅ Chatguard activo: monitoreo en tiempo real de KF2-1 y "
-                      "KF2-2 (alertas + mute/kick; ban solo manual).",
+                      "KF2-2 (1ª falta → advertencia automática; 2ª → sanción; "
+                      "ban solo manual).",
                       dry=args.dry)
         return
     if args.replay:

@@ -49,6 +49,11 @@ if not WEBADMIN_PASS:
     sys.exit("KF2_WEBADMIN_PASS no definido (ver /root/.scl-bot.env)")
 
 POLL_INTERVAL = 5          # segundos entre lecturas de log
+# Circuit breaker: tras N say() seguidos fallidos al MISMO WebAdmin, se
+# pausan los envíos a ese server por BACKOFF s en vez de martillarlo.
+# Evita storms (se vio 1337 warnings/día) cuando login/WebAdmin están caídos.
+BREAKER_THRESHOLD = 3      # fallos seguidos para activar el breaker
+BREAKER_BACKOFF_S = 300     # segundos de pausa al activarse
 RECONNECT_INTERVAL = 30    # reintentos WebAdmin si está caído
 MAX_MSG_LEN = 120          # KF2 chat no muestra mensajes eternos
 COOLDOWN_JOIN_S = 60 * 3   # no re-saludar al mismo playerid dentro de 3 min
@@ -68,6 +73,15 @@ ENDGAME_MSGS = [
     "en www.mazapanchito.cl",
     "Wave final superada! Mazapanchito 15% OFF con PLACERPARAUNGAMER "
     "en www.mazapanchito.cl",
+]
+# Aviso de reglas del ChatGuard (política 2ª falta → sanción, 2026-11-27),
+# combinado con la promo: 1 mensaje por servidor POR DÍA, al iniciar la
+# primera wave. Usa la misma cola/anti-spam/reintento que los saludos.
+RULES_MSGS = [
+    "Juguemos limpio: 1ª falta advertencia, 2ª sanción. Mazapanchito 15% OFF: "
+    "PLACERPARAUNGAMER mazapanchito.cl",
+    "Aviso del server: 2ª falta = sanción (mute/kick). Mazapanchito 15% OFF "
+    "PLACERPARAUNGAMER mazapanchito.cl",
 ]
 
 logging.basicConfig(
@@ -91,6 +105,8 @@ class WebAdminClient:
             urllib.request.HTTPCookieProcessor(self.cj))
         self.logged_in = False
         self._rnd = None
+        self._fail_streak = 0     # say() seguidos fallidos
+        self._breaker_until = 0.0  # epoch hasta el que no se envía
 
     def _get(self, path):
         return self.op.open(self.base + path, timeout=10).read().decode(
@@ -125,6 +141,8 @@ class WebAdminClient:
         """Envía mensaje al chat del servidor. Re-login si la sesión caducó."""
         if len(message) > MAX_MSG_LEN:
             message = message[:MAX_MSG_LEN - 1] + "…"
+        if time.time() < self._breaker_until:
+            return False  # circuit breaker activo: no martillar el WebAdmin
         for attempt in (1, 2):
             try:
                 self._ensure()
@@ -136,12 +154,21 @@ class WebAdminClient:
                 if not m:
                     raise RuntimeError("chat page sin rnd")
                 self._post("/current/chat", {"rnd": m.group(1), "message": message})
+                self._fail_streak = 0
                 return True
             except (urllib.error.URLError, urllib.error.HTTPError, RuntimeError,
                     socket.timeout, OSError) as e:
                 self.logged_in = False
                 if attempt == 2:
-                    log.warning(f"{self.label}: say() falló: {e}")
+                    self._fail_streak += 1
+                    if self._fail_streak >= BREAKER_THRESHOLD:
+                        self._breaker_until = time.time() + BREAKER_BACKOFF_S
+                        log.warning(
+                            f"{self.label}: circuit breaker ON tras "
+                            f"{self._fail_streak} fallos seguidos ({e}) — "
+                            f"pausando envíos {BREAKER_BACKOFF_S}s")
+                    else:
+                        log.warning(f"{self.label}: say() falló: {e}")
                     return False
         return False
 
@@ -256,7 +283,9 @@ class KF2Watcher:
         self.game_state = None
         # Anti-spam joins: playerid → último saludo (epoch)
         self.last_greet = {}
-        self.msg_cursor = {"join": 0, "end": 0}
+        self.msg_cursor = {"join": 0, "end": 0, "rules": 0}
+        # fecha (YYYY-MM-DD local) del último aviso de reglas enviado
+        self.rules_sent_on = None
         # Saludos en cola: esperan al inicio de una wave para enviarse
         # (con Join succeeded el jugador sigue en selección de personaje y
         # el chat del HUD no se renderiza — no lo ve). Al iniciar la wave
@@ -335,6 +364,7 @@ class KF2Watcher:
             )
             if wave_started:
                 self.flush_greet_queue()
+                self.maybe_announce_rules()
             # --- Fin de partida: partida en progreso → terminó (wave vuelve a 1
             # o bInProgress pasa a False). Solo cuenta si la partida tuvo
             # sustancia (alcanzó wave >= 4) — evita spam por joins fugaces
@@ -434,6 +464,18 @@ class KF2Watcher:
         for msg in due:
             log.info(f"{self.label}: WAVE INICIA → liberando saludo")
             self.say_now(msg)
+
+    def maybe_announce_rules(self):
+        """Aviso de reglas del ChatGuard: 1 por servidor al día, en la wave
+        1 de cada día (jugadores ya en el mapa, chat del HUD visible)."""
+        today = time.strftime("%Y-%m-%d")
+        if self.rules_sent_on == today:
+            return
+        self.rules_sent_on = today
+        tmpl = RULES_MSGS[self.msg_cursor["rules"] % len(RULES_MSGS)]
+        self.msg_cursor["rules"] += 1
+        log.info(f"{self.label}: AVISO DE REGLAS del día → cola")
+        self.say_now(tmpl)
 
     def on_game_end(self):
         msg = ENDGAME_MSGS[self.msg_cursor["end"] % len(ENDGAME_MSGS)]
